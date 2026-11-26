@@ -1,0 +1,424 @@
+diff --git a/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp b/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp
+index 46e4d75..19f0860 100644
+--- a/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp
++++ b/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp
+@@ -118,6 +118,8 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream);
+ /// counts (device, optional): [0] entries, [1] entries no GPU holds, [2] entries dropped (added to).
+ void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
+                      unsigned long long* counts, void* stream);
++void lab_route_weight_prune(int32_t* ids, float* weights, int n_entries, int k, int min_k, float eps, bool renorm,
++                            void* stream, float cum_mass = 0.0f, float rel_eps = 0.0f);
+ 
+ // ---- a layer whose routed experts are all in VRAM needs nothing from the host
+ /// One group's plan, built on the device when every routed expert of its n*k entries is resident: the host pool's
+diff --git a/src/models/qwen4exp/decode/mtp/forward.cpp b/src/models/qwen4exp/decode/mtp/forward.cpp
+index 677cf2b..34c0b3f 100644
+--- a/src/models/qwen4exp/decode/mtp/forward.cpp
++++ b/src/models/qwen4exp/decode/mtp/forward.cpp
+@@ -253,6 +253,18 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
+             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
+             native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+         }
++        static const int lab_mtp_moe_k = []() {
++            const char* s = std::getenv("BASALT_LAB_MTP_MOE_K");
++            int v = (s && *s) ? std::atoi(s) : 0;
++            return (v >= 1 && v <= 9) ? v : 0;
++        }();
++        static const bool lab_mtp_moe_renorm = []() {
++            const char* s = std::getenv("BASALT_LAB_MTP_MOE_RENORM");
++            return !(s && *s && std::atoi(s) == 0);
++        }();
++        if (lab_mtp_moe_k > 0 && (int) (T * K) <= 128) {
++            lab_route_weight_prune(ids_, w_, (int) (T * K), (int) K, lab_mtp_moe_k, 1.0f, lab_mtp_moe_renorm, cs);
++        }
+         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) basalt::kernels::cpu::BLOB, grp_ptr_,
+                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+diff --git a/src/models/qwen4exp/decode/verify/record_layer.cpp b/src/models/qwen4exp/decode/verify/record_layer.cpp
+index 7e8dc06..6c37864 100644
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -303,6 +303,66 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
+                             v_.dm_->route_counts, cs);
+     }
++    if ((dm || v_.ar_on()) && n * (int) K <= kDmCap) {
++        static const float lab_moe_eps = []() {
++            const char* s = std::getenv("BASALT_LAB_MOE_PRUNE_EPS");
++            return (s && *s) ? std::strtof(s, nullptr) : 0.0f;
++        }();
++        static const int lab_moe_min_k = []() {
++            const char* s = std::getenv("BASALT_LAB_MOE_MIN_K");
++            int v = (s && *s) ? std::atoi(s) : 6;
++            if (v < 1) v = 1;
++            if (v > 9) v = 9;
++            return v;
++        }();
++        static const bool lab_moe_renorm = []() {
++            const char* s = std::getenv("BASALT_LAB_MOE_RENORM");
++            return !(s && *s && std::atoi(s) == 0);
++        }();
++        static const int lab_moe_lmin = []() {
++            const char* s = std::getenv("BASALT_LAB_MOE_LAYER_MIN");
++            return (s && *s) ? std::atoi(s) : 0;
++        }();
++        static const int lab_moe_lmax = []() {
++            const char* s = std::getenv("BASALT_LAB_MOE_LAYER_MAX");
++            return (s && *s) ? std::atoi(s) : 9999;
++        }();
++        static const float lab_moe_cum_mass = []() {
++            const char* s = std::getenv("BASALT_LAB_MOE_CUM_MASS");
++            return (s && *s) ? std::strtof(s, nullptr) : 0.0f;
++        }();
++        static const float lab_moe_rel_eps = []() {
++            const char* s = std::getenv("BASALT_LAB_MOE_REL_EPS");
++            return (s && *s) ? std::strtof(s, nullptr) : 0.0f;
++        }();
++        static const int lab_moe_cmin = []() {
++            const char* s = std::getenv("BASALT_LAB_MOE_CORE_MIN");
++            return (s && *s) ? std::atoi(s) : 9999;
++        }();
++        static const int lab_moe_cmax = []() {
++            const char* s = std::getenv("BASALT_LAB_MOE_CORE_MAX");
++            return (s && *s) ? std::atoi(s) : -1;
++        }();
++        static const int lab_moe_ck = []() {
++            const char* s = std::getenv("BASALT_LAB_MOE_CORE_K");
++            return (s && *s) ? std::atoi(s) : -1;
++        }();
++        static const float lab_moe_cmass = []() {
++            const char* s = std::getenv("BASALT_LAB_MOE_CORE_MASS");
++            return (s && *s) ? std::strtof(s, nullptr) : -1.0f;
++        }();
++        if (lab_moe_eps > 0.0f && (int) l >= lab_moe_lmin && (int) l <= lab_moe_lmax) {
++            int eff_k = lab_moe_min_k;
++            float eff_mass = lab_moe_cum_mass;
++            if ((int) l >= lab_moe_cmin && (int) l <= lab_moe_cmax) {
++                if (lab_moe_ck >= 1 && lab_moe_ck <= 9) eff_k = lab_moe_ck;
++                if (lab_moe_cmass >= 0.0f) eff_mass = lab_moe_cmass;
++            }
++            PdlScope pt(false);
++            lab_route_weight_prune(v_.ids_, v_.w_, n * (int) K, (int) K, eff_k, lab_moe_eps, lab_moe_renorm, cs,
++                                   eff_mass, lab_moe_rel_eps);
++        }
++    }
+     if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
+         DmRouteArgs ra;
+         ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;
+diff --git a/src/models/qwen4exp/kernels/dec_moe.cuh b/src/models/qwen4exp/kernels/dec_moe.cuh
+index d012b65..76dafde 100644
+--- a/src/models/qwen4exp/kernels/dec_moe.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe.cuh
+@@ -210,7 +210,7 @@ __device__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const
+         if (tid < n) {
+             const int32_t kd = kind[tid];
+             r->ids[tid] = ids[tid];
+-            r->kind[tid] = kd == 3 + q ? 2 : kd >= 0 ? 0 : -1;
++            r->kind[tid] = kd == 3 + q ? 2 : kd >= 0 ? 0 : (kd == -2 ? -2 : -1);
+         }
+         if (tid == 0) {
+             r->n_tok = a.n_tok;
+@@ -253,7 +253,7 @@ __device__ void dm_ring_head(const DmRouteArgs& a, const int32_t* res0, const in
+         const int32_t e = r_ids[tid];
+         bool ok = e >= 0 && e < a.n_expert;
+         for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = r_ids[j] != e;
+-        r_kind[tid] = ok ? dm_tier_rows(a, res0, res1, e) : -1;
++        r_kind[tid] = ok ? dm_tier_rows(a, res0, res1, e) : (e < 0 ? -2 : -1);
+     }
+     __syncthreads();
+     if (a.peer_cap > 0) {   // dm_route_kernel's cap: the peer's groups past peer_cap go to the CPU pool
+@@ -273,7 +273,8 @@ __device__ void dm_ring_head(const DmRouteArgs& a, const int32_t* res0, const in
+     }
+     dm_stage_split(a, r_ids, r_kind, n, tid, r_pf);
+     if (tid < n) {
+-        if (r_kind[tid] < 0) atomicAdd(&r_cnt[0], 1);
++        if (r_kind[tid] == -1) atomicAdd(&r_cnt[0], 1);
++        else if (r_kind[tid] == -2) {}   // lab pruned slot: skip CPU and VRAM
+         else if (r_kind[tid] == 2) atomicAdd(&r_cnt[1], 1);
+         else if (r_kind[tid] >= 3) atomicAdd(&r_cnt[r_kind[tid]], 1);   // further peer q at 3 + q
+         else atomicAdd(&r_cnt[2], 1);
+diff --git a/src/models/qwen4exp/kernels/dec_moe_kernels.cuh b/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
+index 8c24d76..4580559 100644
+--- a/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
+@@ -24,7 +24,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
+         // one entry per token (kDmMaxEnt, the persistent kernels' shared rows)
+         bool ok = e >= 0 && e < a.n_expert;
+         for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = s_ids[j] != e;
+-        s_kind[tid] = ok ? dm_tier(a, e) : -1;
++        s_kind[tid] = ok ? dm_tier(a, e) : (e < 0 ? -2 : -1);
+     }
+     __syncthreads();
+     if (a.peer_cap > 0) {   // the peer's groups past peer_cap (distinct ids in routing order) go to the CPU pool
+@@ -45,7 +45,8 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
+     }
+     dm_stage_split(a, s_ids, s_kind, n, tid, s_first);
+     if (tid < n) {
+-        if (s_kind[tid] < 0) atomicAdd(&s_ncpu, 1);
++        if (s_kind[tid] == -1) atomicAdd(&s_ncpu, 1);
++        else if (s_kind[tid] == -2) {}   // lab pruned slot
+         else if (s_kind[tid] == 2) atomicAdd(&s_npeer, 1);
+         else if (s_kind[tid] >= 3) atomicAdd(&s_nx[s_kind[tid] - 3], 1);
+     }
+diff --git a/src/models/qwen4exp/kernels/native_moe.cu b/src/models/qwen4exp/kernels/native_moe.cu
+index 2fe936b..8be7df8 100644
+--- a/src/models/qwen4exp/kernels/native_moe.cu
++++ b/src/models/qwen4exp/kernels/native_moe.cu
+@@ -41,9 +41,10 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
+     parts += tk * k * n_embd; weights += tk * k; if (shared) shared += tk * n_embd; output += tk * n_embd;
+     const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+     if (col >= n_embd) return;
+-    float sum = parts[col] * weights[0];
+-    for (int expert = 1; expert < k; ++expert) {
+-        sum += parts[int64_t(expert) * n_embd + col] * weights[expert];
++    float sum = 0.0f;
++    for (int expert = 0; expert < k; ++expert) {
++        const float we = weights[expert];
++        if (we != 0.0f) sum += parts[int64_t(expert) * n_embd + col] * we;
+     }
+     if (shared) sum += shared[col];
+     output[col] = sum;
+@@ -113,6 +114,7 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float*
+     auto row = [&](int j) -> float {
+         const int64_t off = (tk * k + j) * n_embd + col;
+         const int kd = s_kind[j];
++        if (kd == -2) return 0.0f;   // lab pruned slot
+         if ((unsigned) kd <= 1u) return __fadd_rn(0.0f, parts[off]);   // CUDA0's own and its staged share
+         return __ldcv(kd >= 2 ? peer_rows + off : cpu_rows + off);
+     };
+@@ -209,7 +211,8 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
+     for (int j = 0; j < KM; ++j) {
+         if (j >= k) break;
+         const int kd = s_kind[j];
+-        if ((unsigned) kd > 1u && !(TAG && kd >= 2)) v[j] = __ldcv(mapped_row(j, kd));
++        if (kd == -2) v[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        else if ((unsigned) kd > 1u && !(TAG && kd >= 2)) v[j] = __ldcv(mapped_row(j, kd));
+     }
+     if constexpr (TAG) {
+         // a peer row still holding the tag word is read again until none is; a released window (tag_done past ring)
+diff --git a/src/models/qwen4exp/kernels/s2_expert_grouped.cu b/src/models/qwen4exp/kernels/s2_expert_grouped.cu
+index 4d97043..9dbb2a5 100644
+--- a/src/models/qwen4exp/kernels/s2_expert_grouped.cu
++++ b/src/models/qwen4exp/kernels/s2_expert_grouped.cu
+@@ -874,20 +874,21 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
+     const int e = i < n ? ids[i] : -1;
+     e_s[i] = e;
+     __syncthreads();
+-    int first = i, rank = 0, size = 0;
+-    if (i < n) {
++    int first = (i < n && e >= 0) ? i : -1;
++    int rank = 0, size = 0;
++    if (i < n && e >= 0) {
+         for (int j = 0; j < i; ++j)
+             if (e_s[j] == e) { if (first == i) first = j; ++rank; }
+         if (first == i)
+             for (int j = i; j < n; ++j) size += e_s[j] == e;
+     }
+     first_s[i] = first;
+-    size_s[i] = (i < n && first == i) ? size : 0;
++    size_s[i] = (i < n && e >= 0 && first == i) ? size : 0;
+     __syncthreads();
+     if (i == 0) {
+         int gi = 0, acc = 0;
+         for (int j = 0; j < n; ++j)
+-            if (first_s[j] == j) {
++            if (e_s[j] >= 0 && first_s[j] == j) {
+                 gidx_s[j] = gi;
+                 gstart_s[gi] = acc;
+                 grp_ptr[gi] = (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
+@@ -900,7 +901,7 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
+         counts[1] = acc;
+     }
+     __syncthreads();
+-    if (i < n) {
++    if (i < n && e >= 0) {
+         const int at = gstart_s[gidx_s[first]] + rank;
+         ent_dst[at] = i;
+         ent_tok[at] = i / k_per_tok;
+diff --git a/src/models/qwen4exp/kernels/verify_kernels.cu b/src/models/qwen4exp/kernels/verify_kernels.cu
+index 17c2fe0..fdd1564 100644
+--- a/src/models/qwen4exp/kernels/verify_kernels.cu
++++ b/src/models/qwen4exp/kernels/verify_kernels.cu
+@@ -1070,11 +1070,15 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
+     if (tid < n) {
+         eid = ids[tid];
+         s_ids[tid] = eid;
+-        const int32_t slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+-        if (slot < 0) {
+-            atomicOr(&s_bad, 1);
++        if (eid == -1) {
++            s_ptr[tid] = 0ull;   // lab pruned slot: skip cleanly without error
+         } else {
+-            s_ptr[tid] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++            const int32_t slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
++            if (slot < 0) {
++                atomicOr(&s_bad, 1);
++            } else {
++                s_ptr[tid] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++            }
+         }
+     }
+     __syncthreads();
+@@ -1091,16 +1095,21 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
+     int rank_in_group = 0;
+     int count_same = 0;
+     if (tid < n) {
+-        for (int j = 0; j < n; ++j) {
+-            if (s_ids[j] == eid) {
+-                if (j < first_j) first_j = j;
+-                if (j < tid) ++rank_in_group;
+-                ++count_same;
++        if (eid >= 0) {
++            for (int j = 0; j < n; ++j) {
++                if (s_ids[j] == eid) {
++                    if (j < first_j) first_j = j;
++                    if (j < tid) ++rank_in_group;
++                    ++count_same;
++                }
+             }
++            const bool is_first = (first_j == tid);
++            s_first[tid] = is_first ? 1 : 0;
++            s_cnt[tid] = is_first ? count_same : 0;
++        } else {
++            s_first[tid] = 0;
++            s_cnt[tid] = 0;
+         }
+-        const bool is_first = (first_j == tid);
+-        s_first[tid] = is_first ? 1 : 0;
+-        s_cnt[tid] = is_first ? count_same : 0;
+     }
+     __syncthreads();
+ 
+@@ -1112,7 +1121,7 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
+     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+     int32_t* start2 = pl + ptr_off + 4 * capx;
+ 
+-    if (tid < n && first_j == tid) {
++    if (tid < n && eid >= 0 && first_j == tid) {
+         int grp_idx = 0;
+         int ent_start = 0;
+         for (int j = 0; j < tid; ++j) {
+@@ -1125,18 +1134,22 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
+     }
+     __syncthreads();
+ 
+-    if (tid < n) {
++    if (tid < n && eid >= 0) {
+         const int out_idx = s_gstart[first_j] + rank_in_group;
+         dst[out_idx] = tid;
+         tok[out_idx] = tid / k;
+     }
+     if (tid == 0) {
+         int groups = 0;
+-        for (int j = 0; j < n; ++j) groups += s_first[j];
+-        start[groups] = n;
+-        start2[0] = n;
++        int total_ent = 0;
++        for (int j = 0; j < n; ++j) {
++            groups += s_first[j];
++            total_ent += s_cnt[j];
++        }
++        start[groups] = total_ent;
++        start2[0] = total_ent;
+         counts[0] = groups;
+-        counts[1] = n;
++        counts[1] = total_ent;
+         counts[2] = 0;
+         if (skip != nullptr) {
+             __threadfence();
+@@ -1214,6 +1227,95 @@ void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int
+     check("route_tail_skip");
+ }
+ 
++namespace {
++// Lab Invention A: Window-coalesced VRAM MoE tail pruning with renormalization.
++// Drops tail experts (rank >= min_k) whose router weight < eps ONLY if no other token
++// in the same speculative window keeps that expert (free VRAM reuse!).
++__global__ void __launch_bounds__(kResidentPlanMax) lab_route_weight_prune_kernel(
++    int32_t* __restrict__ ids, float* __restrict__ w, int n, int k, int min_k, float eps, int renorm,
++    float cum_mass, float rel_eps) {
++    __shared__ int32_t s_ids[kResidentPlanMax];
++    __shared__ float s_w[kResidentPlanMax];
++    __shared__ uint8_t s_drop[kResidentPlanMax];
++    __shared__ uint8_t s_final[kResidentPlanMax];
++    const int tid = threadIdx.x;
++    int32_t e = -1;
++    float wi = 0.0f;
++    bool cand_drop = false;
++    const int base = tid - (tid % k);
++    if (tid < n) {
++        e = ids[tid];
++        wi = w[tid];
++        s_ids[tid] = e;
++        s_w[tid] = wi;
++    } else {
++        s_ids[tid] = -1;
++        s_w[tid] = 0.0f;
++        s_drop[tid] = 1;
++    }
++    __syncthreads();
++    if (tid < n) {
++        int rank = 0;
++        float w_max = 0.0f;
++        float sum_all = 0.0f;
++        float cum_above = 0.0f;
++        for (int j = 0; j < k; ++j) {
++            const float wj = s_w[base + j];
++            sum_all += wj;
++            if (wj > w_max) w_max = wj;
++            const bool higher = (wj > wi) || (wj == wi && base + j < tid);
++            if (higher) {
++                ++rank;
++                cum_above += wj;
++            }
++        }
++        const bool ok_eps = (eps >= 1.0f) || (wi < eps);
++        const bool ok_mass = (cum_mass <= 0.0f) || (sum_all > 1e-9f && cum_above >= cum_mass * sum_all);
++        const bool ok_rel = (rel_eps <= 0.0f) || (w_max > 1e-9f && wi < rel_eps * w_max);
++        cand_drop = (e >= 0) && (rank >= min_k) && ok_eps && ok_mass && ok_rel;
++        s_drop[tid] = cand_drop ? 1 : 0;
++    }
++    __syncthreads();
++    if (cand_drop) {
++        for (int j = 0; j < n; ++j) {
++            if (s_ids[j] == e && s_drop[j] == 0) {
++                cand_drop = false;
++                break;
++            }
++        }
++    }
++    if (tid < n) s_final[tid] = cand_drop ? 1 : 0;
++    __syncthreads();
++    if (tid < n) {
++        if (cand_drop) {
++            ids[tid] = -1;
++            w[tid] = 0.0f;
++        } else if (renorm) {
++            float sum_orig = 0.0f;
++            float sum_kept = 0.0f;
++            bool any_drop = false;
++            for (int j = 0; j < k; ++j) {
++                const float wj = s_w[base + j];
++                sum_orig += wj;
++                if (s_final[base + j] == 0) sum_kept += wj;
++                else any_drop = true;
++            }
++            if (any_drop && sum_kept > 1e-9f) {
++                w[tid] = wi * (sum_orig / sum_kept);
++            }
++        }
++    }
++}
++}  // namespace
++
++void lab_route_weight_prune(int32_t* ids, float* weights, int n_entries, int k, int min_k, float eps, bool renorm,
++                            void* stream, float cum_mass, float rel_eps) {
++    if (eps <= 0.0f || min_k < 1 || min_k >= k || n_entries < 1 || n_entries > kResidentPlanMax || k < 1) return;
++    lab_route_weight_prune_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(
++        ids, weights, n_entries, k, min_k, eps, renorm ? 1 : 0, cum_mass, rel_eps);
++    check("lab_route_weight_prune");
++}
++
+ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
+                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err) {
