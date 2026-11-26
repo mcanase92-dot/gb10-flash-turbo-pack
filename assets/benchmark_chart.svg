@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 410" width="920" height="410">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#111c2e"/>
+    </linearGradient>
+    <linearGradient id="barExp49" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="barExp40" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="barStock" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="920" height="410" rx="14" fill="url(#bg)"/>
+  <rect x="1" y="1" width="918" height="408" rx="13" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="42" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="21" font-weight="700">Basalt on NVIDIA GB10 (DGX Spark · sm_121 · 2200 MHz cap)</text>
+  <text x="32" y="64" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="12.5">Qwen3.8-Flash-Next NVFP4 · Stock vs Fixed Top-7 (exp40) vs Adaptive Relative-Weight MoE + Bit-Exact MTP (exp49)</text>
+
+  <!-- Legend -->
+  <rect x="32" y="80" width="12" height="12" rx="3" fill="url(#barStock)"/>
+  <text x="50" y="90" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12">Stock Basalt</text>
+  <rect x="148" y="80" width="12" height="12" rx="3" fill="url(#barExp40)"/>
+  <text x="166" y="90" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12">Fixed Top-7 (exp40)</text>
+  <rect x="306" y="80" width="12" height="12" rx="3" fill="url(#barExp49)"/>
+  <text x="324" y="90" fill="#6ee7b7" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700">Adaptive REL_EPS=0.55 + Bit-Exact MTP (exp49)</text>
+
+  <!-- LEFT PANEL: Decode Speed (tok/s) -->
+  <rect x="28" y="108" width="540" height="274" rx="10" fill="#0f172a" stroke="#1e293b"/>
+  <text x="46" y="133" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Real Decode Throughput (tok/s · higher is better)</text>
+
+  <!-- Group 1: 5-Task Real-World Avg -->
+  <text x="46" y="164" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">5-Task Avg (3x)</text>
+  <rect x="172" y="150" width="233" height="11" rx="3" fill="url(#barStock)"/>
+  <text x="412" y="160" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">77.7</text>
+  <rect x="172" y="164" width="254" height="11" rx="3" fill="url(#barExp40)"/>
+  <text x="433" y="174" fill="#93c5fd" font-family="Consolas, monospace" font-size="11">84.6</text>
+  <rect x="172" y="178" width="264" height="12" rx="3" fill="url(#barExp49)"/>
+  <text x="443" y="188" fill="#6ee7b7" font-family="Consolas, monospace" font-size="11.5" font-weight="700">88.0 (+13.2%)</text>
+
+  <!-- Group 2: Thinking / Reasoning -->
+  <text x="46" y="226" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Thinking Decode</text>
+  <rect x="172" y="212" width="229" height="11" rx="3" fill="url(#barStock)"/>
+  <text x="408" y="222" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">76.2</text>
+  <rect x="172" y="226" width="274" height="11" rx="3" fill="url(#barExp40)"/>
+  <text x="453" y="236" fill="#93c5fd" font-family="Consolas, monospace" font-size="11">91.4</text>
+  <rect x="172" y="240" width="295" height="12" rx="3" fill="url(#barExp49)"/>
+  <text x="474" y="250" fill="#6ee7b7" font-family="Consolas, monospace" font-size="11.5" font-weight="700">98.3 (+29.0%)</text>
+
+  <!-- Group 3: Long Context 25.1K -->
+  <text x="46" y="288" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Long 25K Context</text>
+  <rect x="172" y="274" width="182" height="11" rx="3" fill="url(#barStock)"/>
+  <text x="361" y="284" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">60.7</text>
+  <rect x="172" y="288" width="229" height="11" rx="3" fill="url(#barExp40)"/>
+  <text x="408" y="298" fill="#93c5fd" font-family="Consolas, monospace" font-size="11">76.4</text>
+  <rect x="172" y="302" width="232" height="12" rx="3" fill="url(#barExp49)"/>
+  <text x="411" y="312" fill="#6ee7b7" font-family="Consolas, monospace" font-size="11.5" font-weight="700">77.3 (+27.4%)</text>
+
+  <!-- Group 4: Short 256 tok -->
+  <text x="46" y="350" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Short 256 tok</text>
+  <rect x="172" y="336" width="212" height="11" rx="3" fill="url(#barStock)"/>
+  <text x="391" y="346" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">70.6</text>
+  <rect x="172" y="350" width="238" height="11" rx="3" fill="url(#barExp40)"/>
+  <text x="417" y="360" fill="#93c5fd" font-family="Consolas, monospace" font-size="11">79.5</text>
+  <rect x="172" y="364" width="251" height="12" rx="3" fill="url(#barExp49)"/>
+  <text x="430" y="374" fill="#6ee7b7" font-family="Consolas, monospace" font-size="11.5" font-weight="700">83.6 (+18.4%)</text>
+
+  <!-- RIGHT PANEL: Quality & Accuracy Breakthrough -->
+  <rect x="584" y="108" width="308" height="274" rx="10" fill="#0f172a" stroke="#1e293b"/>
+  <text x="602" y="133" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Quality &amp; Reasoning Gains</text>
+
+  <!-- Card 1: AIME + GPQA -->
+  <rect x="602" y="148" width="272" height="66" rx="8" fill="#132238" stroke="#1e3a5f"/>
+  <text x="616" y="168" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="600">AIME 2025 + GPQA DIAMOND (20 HARD Qs)</text>
+  <text x="616" y="196" fill="#93c5fd" font-family="Segoe UI, Arial, sans-serif" font-size="17" font-weight="700">17/20</text>
+  <text x="676" y="196" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="16">→</text>
+  <text x="702" y="198" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="800">20/20 (100%)</text>
+  <text x="614" y="209" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="9.2">Fixed Top-7 (exp40) vs Adaptive exp49 (+8.1% faster AIME)</text>
+
+  <!-- Card 2: PPL Drift -->
+  <rect x="602" y="226" width="272" height="66" rx="8" fill="#132238" stroke="#1e3a5f"/>
+  <text x="616" y="246" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="600">PERPLEXITY DRIFT VS STOCK (LOWER = CLEANER)</text>
+  <text x="616" y="274" fill="#93c5fd" font-family="Consolas, monospace" font-size="16" font-weight="700">1.0365</text>
+  <text x="684" y="274" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="16">→</text>
+  <text x="710" y="276" fill="#34d399" font-family="Consolas, monospace" font-size="20" font-weight="800">1.0093</text>
+  <text x="795" y="274" fill="#6ee7b7" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="700">(4x cleaner)</text>
+  <text x="616" y="287" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="10">Deep Quality 20-test audit: 19/20 → 20/20 (0 regressions)</text>
+
+  <!-- Card 3: Hermes Zero-Slips -->
+  <rect x="602" y="304" width="272" height="66" rx="8" fill="#0f2922" stroke="#166534"/>
+  <text x="616" y="324" fill="#86efac" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="600">HERMES ZERO-SLIPS + 0ms AUTO-ROUTER</text>
+  <text x="616" y="352" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700">87.5%</text>
+  <text x="676" y="352" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="16">→</text>
+  <text x="702" y="354" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="800">100% (24/24)</text>
+  <text x="614" y="365" fill="#86efac" font-family="Segoe UI, Arial, sans-serif" font-size="9.2">Router calibration: 73.3% → 97.8% (0 under-classifications)</text>
+</svg>
