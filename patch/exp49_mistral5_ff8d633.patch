@@ -1,0 +1,218 @@
+diff --git a/include/basalt/models/mistral5/kernels.hpp b/include/basalt/models/mistral5/kernels.hpp
+index b93d685..feb8acb 100644
+--- a/include/basalt/models/mistral5/kernels.hpp
++++ b/include/basalt/models/mistral5/kernels.hpp
+@@ -125,6 +125,7 @@ void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes
+ /// `peer_only`: the ring asks for the second card's pairs alone (a drafter's layer, whose table marks only those).
+ /// With `peer_has` ([n_expert], non-zero: the peer card computes the expert, see PeerLink; not with `peer_only`) the pairs of
+ /// those experts are neither rung nor published (their ids_m entries are -1): the host only sees the pairs the CPU computes.
++/// A pair an opt-in lab prune left as ids[i] == -1 is never rung (its slot adds nothing to the combine).
+ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
+               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
+               const uint8_t* peer_has = nullptr);
+@@ -132,14 +133,23 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* ta
+ /// `link` (link.has non-null) a pair the peer card computes takes its row from link.rows instead (the peer's flag has been
+ /// waited for by peer_wait, which the caller launches first). With
+ /// `warm`, while some pair waits on the host, more blocks pull `warm_bytes` from `warm` into L2 (the next weights to read).
++/// A pair whose ids entry is -1 (an opt-in lab prune) keeps its output row zeroed.
+ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
+                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
+                size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+ /// Fused on-card expert plan (k=10, 512 experts, rows <= 32) and latent q8_1 quantization (width 768), bit-identical
+-/// to native_quantize_q8_1 followed by moe_plan.
++/// to native_quantize_q8_1 followed by moe_plan. A pair whose ids entry is -1 (an opt-in lab prune) enters no group.
+ void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
+                  unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream);
+ 
++/// Opt-in window-coalesced MoE tail pruning with renormalization (exp49 lab port): drops a pair (row, slot) whose rank in
++/// its row is >= `min_k`, whose weight is under `eps` and under `rel_eps` of the row's heaviest, and only when no other
++/// pair of the same window keeps the same expert; pruned pairs become ids = -1 and w = 0 (the planning, ring and combine
++/// kernels treat those as adding nothing). A pair in any window row of [rows rows] at `ids`; `n_entries` = rows * k at
++/// most 1024. No-op unless eps > 0.
++void lab_route_prune(int32_t* ids, float* weights, int n_entries, int k, int min_k, float eps, bool renorm, void* stream,
++                     float rel_eps = 0.0f);
++
+ // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
+ 
+ /// The shapes of one DeltaProduct layer.
+diff --git a/src/models/mistral5/kernels/moe_ring.cu b/src/models/mistral5/kernels/moe_ring.cu
+index b045d45..6ed61b9 100644
+--- a/src/models/mistral5/kernels/moe_ring.cu
++++ b/src/models/mistral5/kernels/moe_ring.cu
+@@ -5,6 +5,7 @@
+ #include "basalt/kernels/doorbell.cuh"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/kernels/q8_1_finite.hpp"
++#include "basalt/kernels/router.hpp"
+ 
+ #include "peer_flags.cuh"
+ 
+@@ -315,4 +316,82 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
+     check("moe_merge");
+ }
+ 
++namespace {
++constexpr int kLabPruneThreads = 1024;
++__global__ void __launch_bounds__(kLabPruneThreads) lab_route_prune_kernel(
++    int32_t* __restrict__ ids, float* __restrict__ w, int n, int k, int min_k, float eps, int renorm, float rel_eps) {
++    __shared__ int32_t s_ids[kLabPruneThreads];
++    __shared__ float s_w[kLabPruneThreads];
++    __shared__ uint8_t s_drop[kLabPruneThreads];
++    __shared__ uint8_t s_final[kLabPruneThreads];
++    const int tid = threadIdx.x;
++    int32_t e = -1;
++    float wi = 0.0f;
++    bool cand_drop = false;
++    const int base = tid - (tid % k);
++    if (tid < n) {
++        e = ids[tid];
++        wi = w[tid];
++        s_ids[tid] = e;
++        s_w[tid] = wi;
++    } else {
++        s_ids[tid] = -1;
++        s_w[tid] = 0.0f;
++        s_drop[tid] = 1;
++    }
++    __syncthreads();
++    if (tid < n) {
++        int rank = 0;
++        float w_max = 0.0f;
++        for (int j = 0; j < k; ++j) {
++            const float wj = s_w[base + j];
++            if (wj > w_max) w_max = wj;
++            if ((wj > wi) || (wj == wi && base + j < tid)) ++rank;
++        }
++        const bool ok_eps = (eps >= 1.0f) || (wi < eps);
++        const bool ok_rel = (rel_eps <= 0.0f) || (w_max > 1e-9f && wi < rel_eps * w_max);
++        cand_drop = (e >= 0) && (rank >= min_k) && ok_eps && ok_rel;
++        s_drop[tid] = cand_drop ? 1 : 0;
++    }
++    __syncthreads();
++    if (cand_drop) {
++        for (int j = 0; j < n; ++j) {
++            if (s_ids[j] == e && s_drop[j] == 0) {
++                cand_drop = false;
++                break;
++            }
++        }
++    }
++    if (tid < n) s_final[tid] = cand_drop ? 1 : 0;
++    __syncthreads();
++    if (tid < n) {
++        if (cand_drop) {
++            ids[tid] = -1;
++            w[tid] = 0.0f;
++        } else if (renorm) {
++            float sum_orig = 0.0f;
++            float sum_kept = 0.0f;
++            bool any_drop = false;
++            for (int j = 0; j < k; ++j) {
++                const float wj = s_w[base + j];
++                sum_orig += wj;
++                if (s_final[base + j] == 0) sum_kept += wj;
++                else any_drop = true;
++            }
++            if (any_drop && sum_kept > 1e-9f) {
++                w[tid] = wi * (sum_orig / sum_kept);
++            }
++        }
++    }
++}
++}  // namespace
++
++void lab_route_prune(int32_t* ids, float* weights, int n_entries, int k, int min_k, float eps, bool renorm, void* stream,
++                     float rel_eps) {
++    if (eps <= 0.0f || min_k < 1 || min_k >= k || n_entries < 1 || n_entries > kLabPruneThreads || k < 1) return;
++    lab_route_prune_kernel<<<1, kLabPruneThreads, 0, (cudaStream_t) stream>>>(
++        ids, weights, n_entries, k, min_k, eps, renorm ? 1 : 0, rel_eps);
++    check("lab_route_prune");
++}
++
+ }  // namespace basalt::models::mistral5
+diff --git a/src/models/mistral5/kernels/ops.cu b/src/models/mistral5/kernels/ops.cu
+index 7fc609f..5d6d89e 100644
+--- a/src/models/mistral5/kernels/ops.cu
++++ b/src/models/mistral5/kernels/ops.cu
+@@ -4,6 +4,7 @@
+ #include "basalt/models/mistral5/kernels.hpp"
+ 
+ #include "basalt/kernels/pdl.hpp"
++#include "basalt/kernels/router.hpp"
+ #include "basalt/prefill/mxfp8_scale.cuh"
+ #include <cuda_pipeline.h>
+ #include "q8_1_put.cuh"
+@@ -132,7 +133,7 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
+         float v = 0.f;
+ #pragma unroll
+         for (int j = 0; j < kMaxSlots; ++j)
+-            if (j < k) v += wj[j] * ev[j];
++            if (j < k && wj[j] != 0.f) v += wj[j] * ev[j];   // a zero weight (an opt-in pruned slot) adds its row's baseline
+         if constexpr (Full) saved[c] = v;
+         else o[i] = v;
+         ss += v * v;
+diff --git a/src/models/mistral5/session_forward.cpp b/src/models/mistral5/session_forward.cpp
+index b15a258..f01ae8f 100644
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -16,10 +16,52 @@
+ #include "models/mistral5/prompt.hpp"
+ 
+ #include <cmath>
++#include <cstdlib>
+ #include <utility>
+ 
+ namespace basalt::models::mistral5 {
+ namespace bk = basalt::kernels;
++namespace {
++
++// The lab's MoE tail prune (BASALT_LAB_MOE_*): read once, and off (the default) nothing launches and every window
++// behaves exactly as stock. Only the main window's ids buffer (w.ids) may be pruned, never the doorbell's choices —
++// lab runs have the tier on the card, and `moe_route` falls back to `w.ids` when nothing is off it (`ex.tab` would
++// index past the host table for the doorbell's copy).
++struct LabPrune {
++    float eps = 0.0f;
++    float rel_eps = 0.0f;
++    int min_k = 6;
++    bool renorm = true;
++    int lmin = 0;
++    int lmax = 9999;
++};
++
++const LabPrune& lab_prune() {
++    static const LabPrune lp = []() {
++        LabPrune v;
++        if (const char* s = std::getenv("BASALT_LAB_MOE_PRUNE_EPS"); s && *s) v.eps = std::strtof(s, nullptr);
++        if (const char* s = std::getenv("BASALT_LAB_MOE_REL_EPS"); s && *s) v.rel_eps = std::strtof(s, nullptr);
++        if (const char* s = std::getenv("BASALT_LAB_MOE_MIN_K"); s && *s) {
++            v.min_k = std::atoi(s);
++            if (v.min_k < 1) v.min_k = 1;
++            if (v.min_k > 9) v.min_k = 9;
++        }
++        if (const char* s = std::getenv("BASALT_LAB_MOE_RENORM"); s && *s) v.renorm = std::atoi(s) != 0;
++        if (const char* s = std::getenv("BASALT_LAB_MOE_LAYER_MIN"); s && *s) v.lmin = std::atoi(s);
++        if (const char* s = std::getenv("BASALT_LAB_MOE_LAYER_MAX"); s && *s) v.lmax = std::atoi(s);
++        return v;
++    }();
++    return lp;
++}
++
++// The prune when the lab is on, this layer is in range and the pairs fit one kernel's block.
++void lab_prune_window(const MoeWeights& mw, int32_t* ids, float* w, int rows, int k, void* stream) {
++    const LabPrune& lp = lab_prune();
++    if (lp.eps <= 0.0f || mw.layer < lp.lmin || mw.layer > lp.lmax) return;
++    lab_route_prune(ids, w, rows * k, k, lp.min_k, lp.eps, lp.renorm, stream, lp.rel_eps);
++}
++
++}  // namespace
+ 
+ // A call's tokens and positions (pos0..) to the card.
+ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
+@@ -329,6 +371,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
+         bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
+         bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+     }
++    if (!w.prompt_rows(rows)) lab_prune_window(mw, ids, w.rw, rows, k, stream_);   // opt-in exp49 (no-op when off)
+     if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
+     if (off) ex.ring(mw.layer, rows, w.lat, stream_);
+     else if (ex.off_card()) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out
