@@ -1,0 +1,84 @@
+{
+  "platform": "NVIDIA GB10 (ARM64 Blackwell SM121, 128 GB unified memory)",
+  "model": "Qwen3.8-Flash-Next (177B MoE NVFP4 DQ6_K)",
+  "dflash2_drafter": "incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0, 603M BF16)",
+  "notes": "All arms measured sequentially on the same GB10 machine with identical prompts, --kv int8, and --parallel 1. DFlash2 was injected into a separate copy of the model pack via convert.py --drafter.",
+  "arms": [
+    {
+      "id": "exp49_mmap",
+      "description": "Basalt + exp49 adaptive MoE tail pruning + --mmap-experts",
+      "rw5_avg_tps": 88.01,
+      "rw5_per_task_tps": {
+        "es_report": 71.25,
+        "python_code": 96.66,
+        "sql_analysis": 101.86,
+        "architecture": 72.80,
+        "reasoning": 97.49
+      },
+      "dq20_passed": 20,
+      "dq20_total": 20,
+      "dq20_failed": [],
+      "avg_prefix_match_pct": 55.6,
+      "avg_token_match_pct": 57.6,
+      "avg_ppl_ratio": 1.0095,
+      "mem_free_gib": 43.4
+    },
+    {
+      "id": "v080_mtp_mmap",
+      "description": "Basalt v0.8.0 stock + native MTP + --mmap-experts",
+      "rw5_avg_tps": 76.81,
+      "rw5_per_task_tps": {
+        "es_report": 61.41,
+        "python_code": 88.33,
+        "sql_analysis": 82.56,
+        "architecture": 65.59,
+        "reasoning": 86.17
+      },
+      "dq20_passed": 19,
+      "dq20_total": 20,
+      "dq20_failed": ["math_arith_direct"],
+      "avg_prefix_match_pct": 100.0,
+      "avg_token_match_pct": 100.0,
+      "avg_ppl_ratio": 1.0,
+      "mem_free_gib": 43.1
+    },
+    {
+      "id": "v080_dflash2_mmap",
+      "description": "Basalt v0.8.0 + DFlash2 drafter + --mmap-experts",
+      "rw5_avg_tps": 55.18,
+      "rw5_per_task_tps": {
+        "es_report": 43.03,
+        "python_code": 72.09,
+        "sql_analysis": 48.91,
+        "architecture": 44.30,
+        "reasoning": 67.56
+      },
+      "dq20_passed": 19,
+      "dq20_total": 20,
+      "dq20_failed": ["math_arith_direct"],
+      "avg_prefix_match_pct": 100.0,
+      "avg_token_match_pct": 100.0,
+      "avg_ppl_ratio": 1.0,
+      "mem_free_gib": 43.1
+    },
+    {
+      "id": "v080_dflash2_resident",
+      "description": "Basalt v0.8.0 + DFlash2 drafter (resident, no mmap)",
+      "rw5_avg_tps": 55.05,
+      "rw5_per_task_tps": {
+        "es_report": 43.08,
+        "python_code": 72.04,
+        "sql_analysis": 48.80,
+        "architecture": 44.30,
+        "reasoning": 67.05
+      },
+      "dq20_passed": 19,
+      "dq20_total": 20,
+      "dq20_failed": ["math_arith_direct"],
+      "avg_prefix_match_pct": 100.0,
+      "avg_token_match_pct": 100.0,
+      "avg_ppl_ratio": 1.0,
+      "mem_free_gib": 21.8
+    }
+  ]
+}
