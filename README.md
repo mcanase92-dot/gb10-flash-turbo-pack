@@ -1,6 +1,6 @@
 # GB10 Flash Turbo Pack (`exp49`)
 
-Opt-in **speculative-window-aware MoE tail pruning** + verified **NVIDIA GB10** (`DGX Spark`, `ASUS Ascent GX10`, `HP ZGX Nano`, `Dell Pro Max GB10`, `MSI`) tuning pack for running **Qwen3.8-Flash-Next (177B MoE NVFP4)** on **Basalt**.
+Opt-in **speculative-window-aware MoE tail pruning** + verified **NVIDIA GB10** (`DGX Spark`, `ASUS Ascent GX10`, `HP ZGX Nano`, `Dell Pro Max GB10`, `MSI`) tuning pack for **Basalt** (`Qwen3.8-Flash-Next` 177B NVFP4 & `Mistral-5-Nano-Preview` 55 GB MXFP4).
 
 > **Honest headline:** On the same GB10 unit, `exp49 + --mmap-experts` achieves **88.01 tok/s** average across 5 real-world tasks (**+14.6%** over stock Basalt v0.8.0 + MTP at **76.81 tok/s**, and **+59.5%** over Basalt v0.8.0 + DFlash2 at **55.18 tok/s**), passes **20/20** quality-gate tasks (`1.0095x` ppl ratio), and leaves **43.4 GiB** of unified memory free.
 
@@ -26,20 +26,43 @@ Even though DFlash2 speeds up high-bandwidth data-center GPUs (e.g. GB300), on a
 
 ---
 
+## Basalt `main` (`ff8d63337f`) Paired Quality & Cross-Model Generalization (GB10)
+
+Both architectures below were ported cleanly onto Basalt `main` (`ff8d63337f`, which includes the `#2321` UMA residency fix) and verified for **zero-impact parity** (`128/128` exact greedy token match on all 3 models with `BASALT_LAB_MOE_*` unset). Paired teacher-forced quality (`score=<prompt_len> score_top=256`, `PPL = exp(-mean(log(p)))`) was measured on the exact same stock `A1` token streams.
+
+| Model (Architecture) | Preset / Env Knobs | Pooled tok/s (Δ) | `conv` / `struct` / `prose` tok/s | Quality (`KLD` / `Top-1` / `PPL ratio`) |
+|---|---|---:|---|---|
+| **`Qwen3.8-Flash-Next`** (177B, 512E, top-10, NVFP4, `qwen4exp`, layers `4..43`) | Stock (`A1`/`A2` avg) | `76.38` (`0.0%`) | `64.44` / `121.22` / `64.49` | `0.00000` / `100%` / `1.0000x` |
+| | Conservative (`min_k=8, rel_eps=0.25`) | **`78.04` (`+2.17%`)** | `65.72` / `122.62` / `66.36` | KLD `0.0036` / `0.00001` / `0.0039` · Top-1 `96.3–100%` · PPL `1.000–1.004x` |
+| | Balanced (`min_k=7, rel_eps=0.35`) | **`81.49` (`+6.69%`)** | `69.48` / `124.11` / `69.62` | KLD `0.0087` / `0.00001` / `0.0119` · Top-1 `93.7–100%` · PPL `1.000–1.009x` |
+| | `exp49` verify-only (`min_k=5, rel_eps=0.55`) | **`85.09` (`+11.40%`)** | `75.04` / `131.49` / `69.80` | KLD `0.038` / `0.00011` / `0.051` · Top-1 `91.6–100%` · PPL `1.000–1.051x` |
+| | `exp49` + `MTP_MOE_K=5` | **`87.47` (`+14.52%`)** | `79.20` / `131.54` / `71.09` | *(identical target logprobs; `300/300` exact on `struct`)* |
+| **`Mistral-5-Nano-Preview`** (55 GB, 28 expert layers, 512E, top-10, MXFP4, `mistral5`, layers `2..25`) | Stock (`A1`/`A2` avg) | `57.80` (`0.0%`) | `43.67` / `118.65` / `48.59` | `0.00000` / `100%` / `1.0000x` |
+| | Conservative (`min_k=8, rel_eps=0.25`) | `56.75` (`-1.8%`) | **`48.28` (`+10.6%`)** / `83.12` (`-29.9%`) / **`49.69` (`+2.3%`)** | Prefix KLD `0.00105` / `0.00344` / `0.00523` (`99/100` prose match) |
+| | Balanced (`min_k=7, rel_eps=0.35`) | **`62.46` (`+8.1%`)** | **`53.58` (`+22.7%`)** / `110.91` (`-6.5%`) / **`49.14` (`+1.1%`)** | Prefix KLD `0.00761` / `0.01186` / `0.00587` |
+| | Fast (`min_k=5, rel_eps=0.55`) | **`65.15` (`+12.7%`)** | **`56.15` (`+28.6%`)** / `98.98` (`-16.6%`) / **`55.15` (`+13.5%`)** | Prefix KLD `0.01126` / `0.03190` / `0.03343` |
+| **`Qwen4-35B-A3B`** (32 GB, 256E, top-8, NVFP4, `qwen4exp`) | Negative result *(does not pay off)* | — | Stock `132` / `282` / `103` | Flat/slower throughput while costing `3.3–20.9%` PPL (`KLD 0.018–0.185`) |
+
+*Note on `Mistral-5-Nano` `struct`: structured output slowed down due to speculative-decoding draft divergence on rigid tokens, while free-form `conv` and `prose` accelerated strongly.*
+
+**Cross-model takeaway:** `exp49` VRAM-resident window-coalesced tail pruning pays off specifically on **bandwidth-bound 512-expert top-10 MoEs** on GB10 (`Qwen3.8-Flash-Next` and `Mistral-5-Nano`), and does not help smaller 256-expert top-8 MoEs (`Qwen4-35B-A3B`). `Qwen3.8-Flash-Next` results were also independently replicated on a second DGX Spark in [`jesdga95/basalt#3840`](https://github.com/jesdga95/basalt/issues/3840) (`+7.98%` pooled, `300/300` exact structured output).
+
+---
+
 ## How `exp49` Works (Transparent Engineering Trade-off)
 
 This patch is **approximate by design** and intended as an **opt-in** acceleration knob for bandwidth-bound GB10 systems:
 
-1. **Speculative-window-aware MoE tail pruning (verify path, layers 4–43):**
+1. **Speculative-window-aware MoE tail pruning (verify path, layers 4–43 on `Qwen3.8-Flash-Next`, layers 2–25 on `Mistral-5-Nano`):**
    - Only considers low-weight tail experts at rank `>= BASALT_LAB_MOE_MIN_K` (default `5`) whose routing weight is below `BASALT_LAB_MOE_REL_EPS` (`0.55`) × max expert weight.
    - **Window reuse guard:** skips pruning any expert that is already loaded/used by another token inside the same speculative verification window (avoiding wasted cuts).
    - **Renormalization:** remaining weights are renormalized (`BASALT_LAB_MOE_RENORM=1`), and pruned slots carry sentinel markers so combine/ring kernels skip them cleanly without touching VRAM or CPU.
 2. **MTP drafter MoE pruning (`BASALT_LAB_MTP_MOE_K=5`):**
-   - Applies the same lightweight tail pruning inside the native MTP drafter.
+   - Applies the same lightweight tail pruning inside the native MTP drafter (`Qwen3.8-Flash-Next`).
 3. **Zero impact when disabled:**
-   - Unsetting the `BASALT_LAB_*` env vars (or setting `BASALT_LAB_MOE_PRUNE_EPS=0`) restores exact unmodified routing.
+   - Unsetting the `BASALT_LAB_*` env vars (or setting `BASALT_LAB_MOE_PRUNE_EPS=0`) restores exact unmodified routing (`128/128` exact match verified on all 3 models).
 
-> **Trade-off note:** Because tail experts are dropped in mid-layers, greedy token streams diverge from stock (`57.6%` exact token match, `55.6%` prefix match), while aggregate perplexity stays nearly identical (`1.0095x` ratio) and practical coding/reasoning/SQL accuracy stayed **20/20** in our test suite. If you require bit-exact greedy parity with the unpruned checkpoint, keep this patch disabled.
+> **Trade-off note:** Because tail experts are dropped in mid-layers, greedy token streams diverge from stock (`57.6%` exact token match, `55.6%` prefix match on `Qwen3.8-Flash-Next`), while aggregate perplexity stays nearly identical (`1.0095x` ratio) and practical coding/reasoning/SQL accuracy stayed **20/20** in our test suite. If you require bit-exact greedy parity with the unpruned checkpoint, keep this patch disabled.
 
 ---
 
@@ -57,15 +80,27 @@ Alongside `exp49`, these stock Basalt flags made a huge real-world difference on
 ## Quick Start
 
 ### 1. Apply the patch
-- **On Basalt v0.4.1 / `dingzhao100/basalt-arm-sm121-dgxspark` base (`3bb4f95`):**
+- **On Basalt `main` (`ff8d63337f`) — recommended:**
+  - **`Qwen3.8-Flash-Next` (`qwen4exp`, layers `4..43`):**
+    ```bash
+    git apply patch/exp49_main_ff8d633.patch
+    ```
+  - **`Mistral-5-Nano` (`mistral5`, layers `2..25`):**
+    ```bash
+    git apply patch/exp49_mistral5_ff8d633.patch
+    ```
+    Example balanced runtime env:
+    ```bash
+    BASALT_LAB_MOE_PRUNE_EPS=1.0 BASALT_LAB_MOE_REL_EPS=0.35 BASALT_LAB_MOE_MIN_K=7 BASALT_LAB_MOE_RENORM=1 BASALT_LAB_MOE_LAYER_MIN=2 BASALT_LAB_MOE_LAYER_MAX=25
+    ```
+- **Legacy Basalt v0.4.1 / `dingzhao100/basalt-arm-sm121-dgxspark` base (`3bb4f95`):**
   ```bash
   git apply patch/exp49.patch
   ```
-- **On Basalt v0.7.1:**
+- **Legacy Basalt v0.7.1:**
   ```bash
   python3 patch/apply_exp49_v071.py /path/to/basalt-src
   ```
-  *(For Basalt v0.8.0+, upstream CUDA kernels were refactored; see the discussion in `jesdga95/basalt` if you'd like to collaborate on a clean opt-in port.)*
 
 ### 2. Build
 Standard CMake/CUDA release build inside your Basalt source tree for SM121 (`aarch64`).
@@ -89,7 +124,7 @@ Works on **any NVIDIA GB10 system** (same ARM64 + Blackwell SM121 + 128 GB unifi
 - HP ZGX Nano
 - Dell Pro Max GB10 / MSI variants
 
-*(Environment variables are calibrated specifically for `Qwen3.8-Flash-Next`; other MoE architectures should be recalibrated before enabling.)*
+*(Opt-in pruning is validated for 512-expert top-10 MoEs — `Qwen3.8-Flash-Next` and `Mistral-5-Nano-Preview`. It is not recommended for 256-expert top-8 models such as `Qwen4-35B-A3B`.)*
 
 ## Credits & Upstream
 - Upstream engine: [`jesdga95/basalt`](https://github.com/jesdga95/basalt)
