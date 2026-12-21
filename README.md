@@ -4,6 +4,8 @@ Opt-in **speculative-window-aware MoE tail pruning** + verified **NVIDIA GB10** 
 
 > **Honest headline:** On the same GB10 unit, `exp49 + --mmap-experts` achieves **88.01 tok/s** average across 5 real-world tasks (**+14.6%** over stock Basalt v0.8.0 + MTP at **76.81 tok/s**, and **+59.5%** over Basalt v0.8.0 + DFlash2 at **55.18 tok/s**), passes **20/20** quality-gate tasks (`1.0095x` ppl ratio), and leaves **43.4 GiB** of unified memory free.
 
+![GB10 A/B Benchmarks](assets/benchmark_chart.svg)
+
 ---
 
 ## Verified A/B Benchmarks (NVIDIA GB10, 128 GB Unified Memory)
