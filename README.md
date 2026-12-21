@@ -1,126 +1,97 @@
-# GB10 Flash Turbo Pack — Adaptive MoE Pruning for Basalt + Hermes Zero-Slips Protocol
+# GB10 Flash Turbo Pack (`exp49`)
 
-**Faster *and* more accurate local inference on NVIDIA Blackwell GB10 (DGX Spark, `sm_121`) + zero-slip local agentic workflows for `Qwen3.8-Flash-Next` NVFP4.**
+Opt-in **speculative-window-aware MoE tail pruning** + verified **NVIDIA GB10** (`DGX Spark`, `ASUS Ascent GX10`, `HP ZGX Nano`, `Dell Pro Max GB10`, `MSI`) tuning pack for running **Qwen3.8-Flash-Next (177B MoE NVFP4)** on **Basalt**.
 
-<p align="center">
-  <img src="assets/benchmark_chart.svg" alt="GB10 Basalt exp49 Benchmark Results" width="100%"/>
-</p>
-
-## TL;DR — What This Repo Gives You
-
-After 70 controlled CUDA A/B experiments on **NVIDIA GB10 (121 GB unified memory, Arm64, CUDA 13.0, `sm_121`, measured with a strict 2200 MHz clock cap)** running **Qwen3.8-Flash-Next NVFP4 (`--kv int8`, 100% resident)** on [`basalt-arm-sm121-dgxspark`](https://github.com/dingzhao100/basalt-arm-sm121-dgxspark) (MIT, upstream Basalt by Jesús Gulfo), we found **two small CUDA optimizations (~80 lines of core logic)** that beat fixed top-7 MoE pruning on **both speed AND frontier reasoning accuracy**:
-
-1. **Token-Adaptive Relative-Weight MoE Pruning (`REL_EPS=0.55`, `min_k=5`, layers `4..43`) with Window-Coalesced Free Reuse & Exact Renormalization:**
-   - Instead of blindly chopping experts #8–10 on every token, each tail expert (`rank >= min_k`) is dropped **only if** `w_i < rel_eps * w_max` (weak relative to that token's #1 expert) **and** no other token in the same speculative verification window needs that expert (reusing VRAM loads for free!).
-   - **Result:** Easy syntax/boilerplate tokens drop to `k=5` (**faster**), while uncertain math/logic/science tokens automatically keep `k=8–10` (**4× lower perplexity drift and higher Olympiad accuracy**).
-2. **100% Bit-Exact MTP Draft-Layer MoE Pruning (`MTP_MOE_K=5`):**
-   - Cuts routed MoE expert loads inside the speculative MTP drafter by 50%. Because the main 48-layer verifier checks every draft token, this optimization is **100% mathematically bit-exact on final output**.
-3. **Hermes "Zero-Slips" Protocol + 0 ms Auto-Reasoning Router (`hermes-pack/`):**
-   - Eliminates casual arithmetic, table mix-up, invented-cause, and CJK-leak slips in local agent workflows (**`87.5% → 100.0%`** on our 24-task reproducible benchmark, `+0.16s/task`).
-   - Calibrated 0 ms local prompt classifier (**`73.3% → 97.8%`**, `0` under-classifications across 45 real prompts).
+> **Honest headline:** On the same GB10 unit, `exp49 + --mmap-experts` achieves **88.01 tok/s** average across 5 real-world tasks (**+14.6%** over stock Basalt v0.8.0 + MTP at **76.81 tok/s**, and **+59.5%** over Basalt v0.8.0 + DFlash2 at **55.18 tok/s**), passes **20/20** quality-gate tasks (`1.0095x` ppl ratio), and leaves **43.4 GiB** of unified memory free.
 
 ---
 
-## Measured Results (DGX Spark GB10 · 2200 MHz Clock Cap · `--kv int8`)
+## Verified A/B Benchmarks (NVIDIA GB10, 128 GB Unified Memory)
 
-### 1. Engine Speed & Hard Frontier Shootout (3× repeated 5-task suite + 10 AIME 2025 + 10 GPQA Diamond)
+All arms were run sequentially on the same GB10 machine with `--kv int8`, `--parallel 1`, and identical prompts. Raw sanitized metrics live in [`patch/gb10_v080_ab_results.json`](patch/gb10_v080_ab_results.json).
 
-| Engine Config | 5-Task Real Avg (3×) | Thinking (`tok/s`) | Short 256 (`tok/s`) | Long 25K (`tok/s`) | AIME 2025 (10) | GPQA PhD (10) | Deep Quality (20) | PPL Ratio vs Stock |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Stock Basalt** (`top-10`) | `77.72` | `76.20` | `70.59` | `60.65` | — | — | `19/20` | `1.0000` |
-| **Fixed Top-7** (`exp40`, L4–43) | `84.61 ± 0.35` | `91.41` | `79.47` | `76.43` | `8/10` (`78.1 t/s`) | `9/10` (`93.5 t/s`) | `19/20` | `1.0365` |
-| **Adaptive `exp49` (`REL_EPS=0.55, k=5, MTP=5`)** | **`87.29 ± 0.32`** *(87.99 live)* | **`97.55`** *(98.34 live)* | **`83.57`** | **`77.28`** | **`10/10` (`84.5 t/s`)** | **`10/10` (`94.1 t/s`)** | **`20/20`** | **`1.0093`** |
-| **Adaptive `exp63` (`REL_EPS=0.65, k=5, MTP=6`)** | **`87.85 ± 0.23`** | `93.80` | `77.40` | **`82.78`** | **`10/10` (`84.0 t/s`)** | `9/10` (`95.4 t/s`) | **`20/20`** | **`0.9855`** |
+| Arm | Avg (tok/s) | Report (ES) | Python | SQL | Architecture | Reasoning | DQ20 | PPL Ratio | Token Match | Free RAM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`exp49 + --mmap-experts`** | **88.01** | **71.25** | **96.66** | **101.86** | **72.80** | **97.49** | **20/20** | `1.0095x` | `57.6%` | **43.4 GiB** |
+| Basalt v0.8.0 + MTP + `--mmap-experts` | 76.81 | 61.41 | 88.33 | 82.56 | 65.59 | 86.17 | 19/20* | `1.0000x` | `100.0%` | 43.1 GiB |
+| Basalt v0.8.0 + DFlash2 + `--mmap-experts` | 55.18 | 43.03 | 72.09 | 48.91 | 44.30 | 67.56 | 19/20* | `1.0000x` | `100.0%` | 43.1 GiB |
+| Basalt v0.8.0 + DFlash2 (resident) | 55.05 | 43.08 | 72.04 | 48.80 | 44.30 | 67.05 | 19/20* | `1.0000x` | `100.0%` | 21.8 GiB |
 
-> **Why `exp49` beats fixed top-7 on BOTH speed and accuracy:** Fixed top-7 blindly dropped experts #8–10 even on flat-router math/science tokens (`17/20` on AIME+GPQA, `+3.65%` PPL drift). Relative-weight pruning drops weak tail experts down to `k=5` on confident tokens (`+8.1%` faster on AIME, `+6.7%` faster thinking, `+13.2%` vs stock) while keeping `8–10` experts on hard reasoning tokens (`20/20` AIME+GPQA, `20/20` deep audit, `+0.93%` PPL drift).
+*\*Stock v0.8.0 failed `math_arith_direct` on the 20-task deterministic check. DFlash2 drafter tested: `incoai/Qwen3.8-Flash-Next-DFlash2` (Apache-2.0, 603M BF16) injected via `convert.py --drafter`.*
 
-### 2. Hermes "Zero-Slips" Pack (Measured Live on `exp49`)
-
-| Strategy | 24-Task Zero-Slips Suite | Time | Notes |
-| :--- | :---: | :---: | :--- |
-| Baseline `SOUL_v2` (`minimal` no-think) | `15 / 24 (62.5%)` | `56.9 s` | Shows why sending reports/math/invoices to `minimal` fails |
-| Baseline `SOUL_v2` (`low`) | `21 / 24 (87.5%)` | `113.7 s` | Missed IVA/margin calc, report audit, and box packing |
-| **`SOUL_zero_slips` (`low`)** | **`24 / 24 (100.0%)`** | **`117.6 s`** | **`+12.5%` accuracy for `+0.16 s/task`** |
-| `SOUL_zero_slips` + blind 2nd pass (`minimal`) | `20 / 24 (83.3%)` | `146.8 s` | **Discarded** — blind `minimal` re-pass broke 4 valid JSONs |
-
-- **0 ms Auto-Reasoning Router (`hermes-pack/auto_reasoning_router.py`):** `73.3% (33/45)` → **`97.8% (44/45)`**, cutting under-classifications on PDFs, CSV/Excel, invoices, and reports from `11` to **`0`**.
+### Why DFlash2 was slower than native MTP on GB10
+Even though DFlash2 speeds up high-bandwidth data-center GPUs (e.g. GB300), on a memory-bandwidth-bound GB10 running `Qwen3.8-Flash-Next` it dropped average decode throughput from **76.81 tok/s** (native MTP) to **55.18 tok/s** across all tested `--spec` values (6, default, 10). Native MTP remains the best default drafter on GB10 today.
 
 ---
 
-## Quick Start (3 Steps)
+## How `exp49` Works (Transparent Engineering Trade-off)
 
-### Part 1: Apply the CUDA Patch to Basalt (`basalt-arm-sm121-dgxspark`)
+This patch is **approximate by design** and intended as an **opt-in** acceleration knob for bandwidth-bound GB10 systems:
 
-> **Safety note:** When no `BASALT_LAB_*` env var is set, the compiled binary is **100% bit-identical** to upstream stock Basalt. Note that upstream Basalt's `CONTRIBUTING.md` prefers CLI flags over env vars for official PRs — env vars are used here strictly for effortless A/B experimentation and instant rollback.
+1. **Speculative-window-aware MoE tail pruning (verify path, layers 4–43):**
+   - Only considers low-weight tail experts at rank `>= BASALT_LAB_MOE_MIN_K` (default `5`) whose routing weight is below `BASALT_LAB_MOE_REL_EPS` (`0.55`) × max expert weight.
+   - **Window reuse guard:** skips pruning any expert that is already loaded/used by another token inside the same speculative verification window (avoiding wasted cuts).
+   - **Renormalization:** remaining weights are renormalized (`BASALT_LAB_MOE_RENORM=1`), and pruned slots carry sentinel markers so combine/ring kernels skip them cleanly without touching VRAM or CPU.
+2. **MTP drafter MoE pruning (`BASALT_LAB_MTP_MOE_K=5`):**
+   - Applies the same lightweight tail pruning inside the native MTP drafter.
+3. **Zero impact when disabled:**
+   - Unsetting the `BASALT_LAB_*` env vars (or setting `BASALT_LAB_MOE_PRUNE_EPS=0`) restores exact unmodified routing.
 
-```bash
-# 1. Clone upstream DGX Spark Basalt fork
-git clone https://github.com/dingzhao100/basalt-arm-sm121-dgxspark.git
-cd basalt-arm-sm121-dgxspark
-
-# 2. Apply the clean 8-file patch
-git apply /path/to/gb10-flash-turbo-pack/patch/basalt-gb10-adaptive-moe.patch
-
-# 3. Build normally (Release)
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j 16 --target basalt
-```
-
-Run with the **`exp49` champion** settings:
-
-```bash
-export BASALT_LAB_MOE_PRUNE_EPS=1.0
-export BASALT_LAB_MOE_MIN_K=5
-export BASALT_LAB_MOE_REL_EPS=0.55
-export BASALT_LAB_MOE_RENORM=1
-export BASALT_LAB_MOE_LAYER_MIN=4
-export BASALT_LAB_MOE_LAYER_MAX=43
-export BASALT_LAB_MTP_MOE_K=5
-
-./bin/basalt serve /path/to/Qwen3.8-FN-NVFP4-DQ6_K.basalt \
-  --max-context 262144 --parallel 1 --kv int8 --vision dynamic
-```
-
-Or run **100% bit-exact MTP-only pruning** (zero approximation anywhere):
-
-```bash
-export BASALT_LAB_MTP_MOE_K=6
-./bin/basalt serve /path/to/Qwen3.8-FN-NVFP4-DQ6_K.basalt --max-context 262144 --parallel 1 --kv int8
-```
-
-### Part 2: Run the Hermes Zero-Slips Pack & Benchmark
-
-```bash
-# Test the 0 ms router classifier (45-prompt suite)
-python3 hermes-pack/auto_reasoning_router.py --self-test
-
-# Benchmark any OpenAI-compatible local endpoint against the 24-task Zero-Slips suite
-export OPENAI_API_KEY="your-local-key"
-python3 hermes-pack/bench_zero_slips_24.py \
-  --url http://127.0.0.1:18000 \
-  --soul hermes-pack/SOUL_zero_slips.md \
-  --effort low \
-  --out results_zero_slips.json
-```
+> **Trade-off note:** Because tail experts are dropped in mid-layers, greedy token streams diverge from stock (`57.6%` exact token match, `55.6%` prefix match), while aggregate perplexity stays nearly identical (`1.0095x` ratio) and practical coding/reasoning/SQL accuracy stayed **20/20** in our test suite. If you require bit-exact greedy parity with the unpruned checkpoint, keep this patch disabled.
 
 ---
 
-## Honest Notes: What Did NOT Work (To Save You Hours)
+## Production GB10 Server Flags (Highly Recommended)
 
-Across 70 experiments on GB10, we explicitly tested and **discarded**:
-- **Cumulative-mass MoE gating (`CUM_MASS=0.80–0.90`):** slower (`76–80 tok/s`) and regressed logic tests vs `REL_EPS`.
-- **2-Zone layer schedules (`core 10..37 -> k=5/6`):** dropped deep quality to `18/20` without beating `REL_EPS`.
-- **Pruning without protecting boundary layers `0..3` and `44..47`:** 16× higher drift and lower quality; opening `2..45` hurt short decode speed (`63–66 tok/s`).
-- **Pruning without exact weight renormalization (`RENORM=0`):** broke standard quality checks (`5/6 → 4/6`).
-- **Aggressive `--kv k8v4`:** broke math accuracy (`5/6 → 4/6`).
-- **Truncating MTP draft vocab (`MTP_TIER1_CAP=8192`):** collapsed decode `-20%` (`64.5 tok/s`).
-- **Blind second self-audit pass in `minimal` mode:** broke 4 valid JSON outputs (`24/24 → 20/24`).
+Alongside `exp49`, these stock Basalt flags made a huge real-world difference on 128 GB GB10 machines:
 
-## Hardware & Measurement Hygiene
-- Measured on NVIDIA GB10 unified memory (121 GB, Ubuntu 24.04 aarch64, CUDA 13.0) with a fixed **2200 MHz GPU clock cap** (~30–31 W sustained, 56–57 °C).
-  - **Why the 2200 MHz clock cap?** Many GB10 / DGX Spark owners apply a community-recommended 2200 MHz GPU clock cap to eliminate sudden power-spike shutdowns under heavy sustained GPU workloads (such as local video generation). Because all numbers in this repo were measured *with* that safety cap enabled, uncapped GB10 units or desktop Blackwell GPUs (`sm_120`) should see even higher peak throughput.
-- All speed comparisons use deterministic `temperature=0`, `seed=42`, same CPU affinity, same prompt sets, and 3× repeated real-world runs on finalists.
-- Note on upstream Basalt `CONTRIBUTING.md`: window-coalesced reuse in `exp49` couples token pruning to sibling tokens in the verification window (trade-off for free VRAM reuse on unified memory). If upstreaming to core Basalt, the **bit-exact MTP pruning (`MTP_MOE_K`)** and a **batch-independent `REL_EPS`** variant can be cleanly isolated behind CLI flags.
+- `--mmap-experts` — frees **~21 GiB** of unified memory (`21.8 -> 43.4 GiB` available) with zero throughput loss.
+- `--conversation-cache-mib 4096 --conversation-cache-min-tokens 2048 --conversation-cache-min-free-mib 8192` — stops tiny auxiliary/background requests from evicting long 100K+ token KV caches (eliminating minute-long re-prefills).
+- `--fit-max-tokens` — clamps `max_tokens` to remaining context room instead of returning HTTP 400 near 262K.
+- `--thinking-loop-tokens 24 --answer-room auto` — closes repetitive thinking loops automatically while reserving output budget.
 
-## License
-MIT — see [LICENSE](LICENSE). Full credit to Jesús Gulfo for Basalt and the `basalt-arm-sm121-dgxspark` maintainers.
+---
+
+## Quick Start
+
+### 1. Apply the patch
+- **On Basalt v0.4.1 / `dingzhao100/basalt-arm-sm121-dgxspark` base (`3bb4f95`):**
+  ```bash
+  git apply patch/exp49.patch
+  ```
+- **On Basalt v0.7.1:**
+  ```bash
+  python3 patch/apply_exp49_v071.py /path/to/basalt-src
+  ```
+  *(For Basalt v0.8.0+, upstream CUDA kernels were refactored; see the discussion in `jesdga95/basalt` if you'd like to collaborate on a clean opt-in port.)*
+
+### 2. Build
+Standard CMake/CUDA release build inside your Basalt source tree for SM121 (`aarch64`).
+
+### 3. Run
+Copy and adjust the generic template:
+```bash
+export BASALT_BIN=/path/to/basalt-exp49
+export MODEL_PATH=/path/to/Qwen3.8-FN-NVFP4-DQ6_K.basalt
+bash patch/start-gb10-example.sh
+```
+
+See [`patch/gb10-exp49.env.example`](patch/gb10-exp49.env.example) for all 7 tunable `BASALT_LAB_*` knobs.
+
+---
+
+## Compatibility
+Works on **any NVIDIA GB10 system** (same ARM64 + Blackwell SM121 + 128 GB unified memory architecture):
+- NVIDIA DGX Spark
+- ASUS Ascent GX10
+- HP ZGX Nano
+- Dell Pro Max GB10 / MSI variants
+
+*(Environment variables are calibrated specifically for `Qwen3.8-Flash-Next`; other MoE architectures should be recalibrated before enabling.)*
+
+## Credits & Upstream
+- Upstream engine: [`jesdga95/basalt`](https://github.com/jesdga95/basalt)
+- DGX Spark / GB10 ARM reference fork: [`dingzhao100/basalt-arm-sm121-dgxspark`](https://github.com/dingzhao100/basalt-arm-sm121-dgxspark)
+- DFlash2 drafter tested: `incoai/Qwen3.8-Flash-Next-DFlash2` (Apache-2.0)
+
+If this speeds up your GB10 / DGX Spark setup, a star or benchmark report from your own unit helps keep the tuning pack useful for the community.
